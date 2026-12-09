@@ -11,6 +11,7 @@ the xformers / bitsandbytes / triton imports, unsloth, and a 5-step LoRA train.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 
@@ -27,18 +28,26 @@ def check_torch() -> tuple[int, int]:
     print(f"torch       {torch.__version__}")
     print(f"cuda build  {torch.version.cuda}")
     print(f"arches      {arches}")
-    assert "sm_100" in arches, f"sm_100 missing: {arches}"
-    assert "sm_120" in arches, f"sm_120 missing: {arches}"
+    pascal_build = os.environ.get("UNSLOTH_IMAGE_CUDA_FAMILY") == "cu126"
+    if pascal_build:
+        assert "sm_60" in arches, f"sm_60 missing: {arches}"
+    else:
+        assert "sm_100" in arches, f"sm_100 missing: {arches}"
+        assert "sm_120" in arches, f"sm_120 missing: {arches}"
 
     assert torch.cuda.is_available(), "CUDA not visible -- did you pass --gpus all?"
     cap = torch.cuda.get_device_capability(0)
     name = torch.cuda.get_device_name(0)
     print(f"device 0    {name}  sm_{cap[0]}{cap[1]}")
-    # cu128 wheels ship SASS down to sm_75, so match the entrypoint floor
-    if cap[0] < 7 or (cap[0] == 7 and cap[1] < 5):
+    # cu128 wheels ship SASS down to sm_75, cu126 (the --pascal build) sm_50-90;
+    # match the entrypoint floor
+    if pascal_build:
+        if cap[0] < 5 or cap[0] >= 10:
+            sys.exit(f"FAIL: {name} sm_{cap[0]}{cap[1]} is outside this cu126 image's sm_50-90")
+    elif cap[0] < 7 or (cap[0] == 7 and cap[1] < 5):
         sys.exit(f"FAIL: pre-Turing GPU {name} is not supported by this image")
     if cap[0] < 8:
-        print(f"NOTE: {name} is Turing (sm_{cap[0]}{cap[1]}) -- bf16 unavailable, fp16 fallback.")
+        print(f"NOTE: {name} (sm_{cap[0]}{cap[1]}) -- bf16 unavailable, fp16 fallback.")
     return cap
 
 

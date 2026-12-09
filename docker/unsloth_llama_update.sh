@@ -103,6 +103,23 @@ if [ "$CHECK_ONLY" = "1" ]; then
     exit 0
 fi
 
+# A source-built llama.cpp (the --pascal image) carries kernels no published bundle has;
+# swapping in a bundle would silently drop GGUF inference to the CPU on those GPUs.
+SRC_ARCHS="$("$PY" - "$INSTALL_DIR" <<'PY' 2>/dev/null || true
+import json, os, sys
+try:
+    print(json.load(open(os.path.join(sys.argv[1], "UNSLOTH_PREBUILT_INFO.json"))).get("source_build_cuda_archs") or "")
+except Exception:
+    print("")
+PY
+)"
+if [ -n "$SRC_ARCHS" ] && [ "${UNSLOTH_LLAMA_UPDATE_FORCE:-0}" != "1" ]; then
+    echo "[llama-update] this llama.cpp was compiled from source for CUDA archs $SRC_ARCHS;" >&2
+    echo "[llama-update] the published bundles lack some of them, so updating is refused." >&2
+    echo "[llama-update] Rebuild the image instead, or set UNSLOTH_LLAMA_UPDATE_FORCE=1." >&2
+    exit 1
+fi
+
 # a sibling temp dir is on the same filesystem, so the swap is an atomic rename
 parent="$(dirname "$INSTALL_DIR")"
 

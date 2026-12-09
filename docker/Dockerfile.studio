@@ -52,6 +52,9 @@ ARG UNSLOTH_STUDIO_ZOO_REF=main
 # without the pin the Studio build could re-resolve "latest" and diverge.
 ARG LLAMA_PREBUILT_TAG=latest
 ARG TARGETARCH
+# Empty = the per-arch cu128 below (the published images). build.sh --pascal --studio
+# passes cu126 so the Studio venv matches a cu126 base (the torch check below enforces it).
+ARG TORCH_FAMILY_OVERRIDE=""
 
 # Services run as root here (non-root parity is a follow-up). sshd is key-only,
 # disabled unless PUBLIC_KEY/SSH_KEY is set (see studio_launch.sh). The
@@ -117,6 +120,9 @@ RUN set -eux \
         arm64) TORCH_FAMILY="cu128"; AUDIO_CPP_ACCELERATOR="auto" ;; \
         *) echo "ERROR: unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
     esac \
+    # the audio.cpp CUDA bundle has no Pascal kernels either; let setup decide (CPU)
+ && if [ -n "${TORCH_FAMILY_OVERRIDE}" ]; then TORCH_FAMILY="${TORCH_FAMILY_OVERRIDE}"; fi \
+ && if [ "${TORCH_FAMILY}" = "cu126" ]; then AUDIO_CPP_ACCELERATOR="auto"; fi \
  && mkdir -p "${UNSLOTH_STUDIO_HOME}" \
  && ln -s /opt/unsloth/llama.cpp "${UNSLOTH_STUDIO_HOME}/llama.cpp" \
  && touch /opt/unsloth/llama.cpp/.unsloth-studio-owned \

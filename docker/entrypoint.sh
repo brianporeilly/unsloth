@@ -265,6 +265,14 @@ import torch
 if not torch.cuda.is_available():
     print("ERROR: torch.cuda.is_available() is False despite nvidia-smi working.")
     print()
+    import os
+    if os.environ.get("UNSLOTH_IMAGE_CUDA_FAMILY") == "cu126":
+        print("This is the cu126 (Pascal) build: the host driver must run CUDA 12")
+        print("(>= 525.60.13 via minor-version compatibility; >= 560 for native 12.6).")
+        print("Pascal's last supported driver branch is R580.")
+        print()
+        print("Check the host (NOT the container) with:  nvidia-smi")
+        sys.exit(1)
     print("This image bakes in CUDA 12.8, so the host driver MUST be:")
     print("  >= 570.26   (toolkit floor for cu128, applies to every GPU)")
     print()
@@ -293,6 +301,26 @@ SUPPORTED = (
     ("sm_120", "Blackwell",    "RTX 50-series, RTX PRO 6000 Blackwell"),
     ("sm_121", "Blackwell",    "GB10 (DGX Spark)"),
 )
+import os
+if os.environ.get("UNSLOTH_IMAGE_CUDA_FAMILY") == "cu126":
+    # the opt-in --pascal build: torch cu126 wheels carry sm_50-90 and nothing newer
+    def out_of_range(maj, _mn):
+        return maj < 5 or maj >= 10
+    if out_of_range(major, minor):
+        print()
+        print(f"ERROR: this is the cu126 (Pascal) build of the Unsloth image; it covers sm_50-sm_90.")
+        print(f"       Got {name} sm_{major}{minor}. Use the regular cu128 image for this GPU.")
+        sys.exit(1)
+    if major < 7:
+        print(f"NOTE: {name} is pre-Volta (sm_{major}{minor}): no bf16, no vLLM, no xformers here.")
+        print("      Triton-backed Unsloth kernels are best effort on this generation.")
+    for d in range(1, n):
+        dmaj, dmin = torch.cuda.get_device_capability(d)
+        if out_of_range(dmaj, dmin):
+            dname = torch.cuda.get_device_name(d)
+            print(f"WARNING: GPU {d} ({dname}, sm_{dmaj}{dmin}) is outside this cu126 image's sm_50-90.")
+            print("         exclude it with CUDA_VISIBLE_DEVICES or --gpus device=<supported>.")
+    sys.exit(0)
 if major < 7 or (major == 7 and minor < 5):
     print()
     print(f"ERROR: Unsloth image requires Turing or newer (sm_75+). Got {name} sm_{major}{minor}.")

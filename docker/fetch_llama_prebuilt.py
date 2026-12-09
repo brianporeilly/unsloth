@@ -16,7 +16,12 @@ release's source tarball so the tensor mappings match the binaries. A "latest" t
 resolved at build time; pass a concrete tag for a reproducible build.
 
 Usage (in the Dockerfile):
-    python fetch_llama_prebuilt.py <tag|latest> <targetarch> <install_dir>
+    python fetch_llama_prebuilt.py <tag|latest> <targetarch> <install_dir> [<cuda_archs>]
+
+With <cuda_archs> (a CMAKE_CUDA_ARCHITECTURES list such as "60;61;70"), the binaries are
+compiled from the same release's verified source tarball instead of downloaded. This is
+for GPUs no published bundle covers (Pascal, sm_60/61), and needs nvcc + the CUDA dev
+libraries, so it runs in the builder stage. The layout matches the portable bundles.
 """
 
 import hashlib
@@ -121,8 +126,58 @@ def sanity_check_binaries(install_dir, build_bin):
             )
 
 
+def build_from_source(src_root: str, cuda_archs: str, work: str) -> str:
+    """Compile llama.cpp like the portable bundles (CUDA backend dlopened, so the binaries
+    still run with no GPU) and return a directory holding just the runtime files."""
+    build_dir = os.path.join(work, "build")
+    jobs = os.environ.get("MAX_JOBS") or str(os.cpu_count() or 4)
+    configure = [
+        "cmake", "-S", src_root, "-B", build_dir, "-G", "Ninja",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DBUILD_SHARED_LIBS=ON",
+        "-DGGML_CUDA=ON",
+        f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
+        "-DGGML_NATIVE=OFF",
+        "-DGGML_BACKEND_DL=ON",
+        "-DGGML_CPU_ALL_VARIANTS=ON",
+        # The cudnn-devel builder carries libnccl-dev, so CMake would link libnccl.so.2,
+        # which the runtime image does not register (the bundles don't need it either).
+        # Multi-GPU still works without it, via ggml's slower fallback path.
+        "-DGGML_CUDA_NCCL=OFF",
+        "-DLLAMA_CURL=OFF",
+        "-DLLAMA_BUILD_TESTS=OFF",
+        "-DLLAMA_BUILD_EXAMPLES=OFF",
+        # $ORIGIN so the binaries find their libs after the move, like the bundles
+        "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON",
+        "-DCMAKE_INSTALL_RPATH=$ORIGIN",
+        # libcuda.so.1 comes from the host driver at run time, not from the build image
+        "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined",
+    ]
+    print("configure:", " ".join(configure), flush = True)
+    subprocess.run(configure, check = True)
+    subprocess.run(["cmake", "--build", build_dir, "-j", jobs], check = True)
+    bin_dir = os.path.join(build_dir, "bin")
+    out = os.path.join(work, "built")
+    os.makedirs(out)
+    for entry in os.listdir(bin_dir):
+        path = os.path.join(bin_dir, entry)
+        if entry.startswith("llama-") or ".so" in entry:
+            shutil.copy2(path, os.path.join(out, entry), follow_symlinks = False)
+    # ggml sometimes leaves shared libs beside their targets rather than in bin/
+    for dirpath, _dirs, files in os.walk(build_dir):
+        for name in files:
+            if name.endswith(".so") or ".so." in name:
+                dest = os.path.join(out, name)
+                if not os.path.lexists(dest):
+                    shutil.copy2(os.path.join(dirpath, name), dest, follow_symlinks = False)
+    if not os.path.exists(os.path.join(out, "libggml-cuda.so")):
+        raise SystemExit("FAIL: source build produced no libggml-cuda.so")
+    return out
+
+
 def main() -> None:
     tag, target_arch, install_dir = sys.argv[1], sys.argv[2] or "amd64", sys.argv[3]
+    cuda_archs = sys.argv[4].strip() if len(sys.argv) > 4 else ""
     if tag in ("", "latest"):
         tag = resolve_latest_tag(RELEASE_REPO)
         print(f"resolved latest {RELEASE_REPO} release: {tag}")
@@ -141,25 +196,29 @@ def main() -> None:
         fetch(f"{base_url}/llama-prebuilt-sha256.json", sha_path)
         sums = json.load(open(sha_path))["artifacts"]
 
-        bundle_path = fetch_verified(base_url, bundle_name, sums, work)
-        bundle_dir = os.path.join(work, "bundle")
-        os.makedirs(bundle_dir)
-        with tarfile.open(bundle_path) as tf:
-            tf.extractall(bundle_dir, filter = "tar")
-        os.makedirs(install_dir, exist_ok = True)
-        root = extracted_root(bundle_dir)
-        for entry in os.listdir(root):
-            target = os.path.join(install_dir, entry)
-            shutil.move(os.path.join(root, entry), target)
-            if os.path.isfile(target) and not entry.startswith("lib") and ".so" not in entry:
-                os.chmod(target, 0o755)
-
         source_path = fetch_verified(base_url, source_name, sums, work)
         source_dir = os.path.join(work, "source")
         os.makedirs(source_dir)
         with tarfile.open(source_path) as tf:
             tf.extractall(source_dir, filter = "tar")
         src_root = extracted_root(source_dir)
+
+        os.makedirs(install_dir, exist_ok = True)
+        if cuda_archs:
+            bundle_name = f"source build for CUDA archs {cuda_archs}"
+            root = build_from_source(src_root, cuda_archs, work)
+        else:
+            bundle_path = fetch_verified(base_url, bundle_name, sums, work)
+            bundle_dir = os.path.join(work, "bundle")
+            os.makedirs(bundle_dir)
+            with tarfile.open(bundle_path) as tf:
+                tf.extractall(bundle_dir, filter = "tar")
+            root = extracted_root(bundle_dir)
+        for entry in os.listdir(root):
+            target = os.path.join(install_dir, entry)
+            shutil.move(os.path.join(root, entry), target)
+            if os.path.isfile(target) and not entry.startswith("lib") and ".so" not in entry:
+                os.chmod(target, 0o755)
         converter = os.path.join(src_root, "convert_hf_to_gguf.py")
         gguf_py = os.path.join(src_root, "gguf-py")
         if not (os.path.isfile(converter) and os.path.isdir(gguf_py)):
@@ -183,6 +242,17 @@ def main() -> None:
     marker.setdefault("tag", llama_tag)
     marker.setdefault("release_tag", tag)
     marker.setdefault("published_repo", RELEASE_REPO)
+    if cuda_archs:
+        # unsloth-llama-update reads this and refuses to swap in a bundle without these archs
+        marker["source_build_cuda_archs"] = cuda_archs
+        # A bundle's own marker carries these; without them Studio's setup.sh does not
+        # recognise the tree as a GPU build, so UNSLOTH_LLAMA_KEEP_PREBUILT=1 does not
+        # keep it and the GPU-less image build installs the CPU bundle over it. "source"
+        # is deliberately not "published"/"upstream": no published bundle has these archs.
+        marker["backend"] = "cuda"
+        marker["install_kind"] = "linux-arm64-cuda" if target_arch == "arm64" else "linux-cuda"
+        marker["platform"] = f"linux-{'arm64' if target_arch == 'arm64' else 'x64'}-cuda-source"
+        marker["source"] = "source-build"
     with open(marker_path, "w") as f:
         json.dump(marker, f, indent = 2)
         f.write("\n")

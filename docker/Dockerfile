@@ -32,6 +32,13 @@
 ARG CUDA_VERSION=12.8.1
 ARG UBUNTU_VERSION=24.04
 ARG PYTHON_VERSION=3.12
+# PyTorch wheel family. cu128 (default) is everything above. cu126 is the opt-in
+# Pascal/Volta build (`./build.sh --pascal`): torch 2.11's cu126 wheels carry sm_50-90,
+# no vLLM (needs sm_70+ and cu128), no xformers (no matching wheel), and llama.cpp
+# compiled from source for LLAMA_CUDA_ARCHS since no published bundle has sm_60/61.
+# amd64 only. Pair it with a CUDA 12.6 base so pre-570 drivers still start it.
+ARG CUDA_FAMILY=cu128
+ARG TORCH_CUDA_ARCH_LIST="7.5;8.0;8.6;8.9;9.0;10.0;12.0+PTX"
 
 # Stage 1: builder -- toolkit + dev headers, builds any source extensions.
 FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu${UBUNTU_VERSION} AS builder
@@ -40,6 +47,8 @@ FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu${UBUNTU_VERSION} AS builder
 # wheels available for the platform (xformers aarch64 gap -- see header).
 ARG TARGETARCH
 ARG PYTHON_VERSION
+ARG CUDA_FAMILY
+ARG TORCH_CUDA_ARCH_LIST
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -51,8 +60,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     #   sm_100 Blackwell DC (B100/B200/GB200) | sm_120 Blackwell (RTX 50xx, RTX PRO 6000)
     # sm_103 (B300/GB300) and sm_121 (GB10) omitted: CUDA 12.8 nvcc can't compile
     # them; sm_100/sm_120 SASS covers them via forward-compat. +PTX lets future
-    # revisions JIT. Same list on both arches.
-    TORCH_CUDA_ARCH_LIST="7.5;8.0;8.6;8.9;9.0;10.0;12.0+PTX" \
+    # revisions JIT. Same list on both arches. Set by the TORCH_CUDA_ARCH_LIST ARG
+    # at the top (cu126 builds pass a Pascal-first list).
+    TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" \
     MAX_JOBS=4 \
     CUDA_HOME=/usr/local/cuda \
     # Build-host-independence guards: the build must NEVER introspect a GPU so all
@@ -108,12 +118,19 @@ RUN set -eux \
         arm64) UNSLOTH_EXTRA="huggingface"; XFORMERS_PIN="" ;; \
         *)     echo "ERROR: unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
     esac \
- && echo ">> TARGETARCH=${TARGETARCH:-amd64}, unsloth extra=[${UNSLOTH_EXTRA}], xformers=[${XFORMERS_PIN}]" \
+ && case "${CUDA_FAMILY}" in \
+        cu128) ;; \
+        cu126) [ "${TARGETARCH:-amd64}" = "amd64" ] \
+                   || { echo "ERROR: CUDA_FAMILY=cu126 is amd64-only" >&2; exit 1; }; \
+               XFORMERS_PIN="" ;; \
+        *)     echo "ERROR: unsupported CUDA_FAMILY=${CUDA_FAMILY} (cu128 or cu126)" >&2; exit 1 ;; \
+    esac \
+ && echo ">> TARGETARCH=${TARGETARCH:-amd64}, CUDA_FAMILY=${CUDA_FAMILY}, unsloth extra=[${UNSLOTH_EXTRA}], xformers=[${XFORMERS_PIN}]" \
  && ${VENV}/bin/pip install "uv>=0.13.4" \
  && ${VENV}/bin/uv pip install \
         --python ${VENV}/bin/python \
         --index-strategy unsafe-best-match \
-        --extra-index-url https://download.pytorch.org/whl/cu128 \
+        --extra-index-url https://download.pytorch.org/whl/${CUDA_FAMILY} \
         "torch==2.11.0" "torchvision==0.26.0" "torchaudio==2.11.0" \
         ${XFORMERS_PIN} \
         "triton>=3.6.0" \
@@ -136,7 +153,8 @@ ARG INSTALL_VLLM=auto
 RUN set -eux \
  && WANT_VLLM=0 \
  && case "${INSTALL_VLLM}" in \
-        auto|1|true|yes) WANT_VLLM=1 ;; \
+        auto) [ "${CUDA_FAMILY}" = "cu126" ] || WANT_VLLM=1 ;; \
+        1|true|yes) WANT_VLLM=1 ;; \
         0|false|no) WANT_VLLM=0 ;; \
         *) echo "ERROR: invalid INSTALL_VLLM=${INSTALL_VLLM}" >&2; exit 1 ;; \
     esac \
@@ -200,6 +218,12 @@ RUN set -eux \
         }; \
     else \
         echo ">> vLLM skipped (INSTALL_VLLM=${INSTALL_VLLM}, TARGETARCH=${TARGETARCH:-amd64})"; \
+        # vLLM is what brings fastapi/starlette in, and the unsloth CLI's studio
+        # backend imports them (guarded at the end of this stage). cu126 skips vLLM,
+        # so install them here at Studio's own pin (studio/backend/requirements/studio.txt).
+        if [ "${CUDA_FAMILY}" = "cu126" ]; then \
+            ${VENV}/bin/uv pip install --python ${VENV}/bin/python "fastapi==0.141.1"; \
+        fi; \
     fi
 
 # JupyterLab so the image runs unslothai/notebooks out of the box:
@@ -244,7 +268,7 @@ RUN if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
 RUN set -eux \
  && { ${VENV}/bin/uv pip install \
         --python ${VENV}/bin/python \
-        --index-url https://download.pytorch.org/whl/cu128 \
+        --index-url https://download.pytorch.org/whl/${CUDA_FAMILY} \
         "torchcodec==0.11.0" \
    && ${VENV}/bin/uv pip install --python ${VENV}/bin/python nvidia-npp-cu12; } \
  || echo ">> torchcodec bake skipped (no matching wheel for ${TARGETARCH:-amd64})"
@@ -350,9 +374,10 @@ RUN set -eux \
 # (2) required packages verified via metadata only -- we do NOT import unsloth/
 #     unsloth_zoo (their __init__ needs a real CUDA device). Import correctness is
 #     exercised at deploy time by smoke_test.py with --gpus all.
-RUN TARGETARCH="${TARGETARCH:-amd64}" ${VENV}/bin/python - <<'PY'
+RUN TARGETARCH="${TARGETARCH:-amd64}" CUDA_FAMILY="${CUDA_FAMILY}" ${VENV}/bin/python - <<'PY'
 import os, platform
 target = os.environ.get("TARGETARCH", "amd64")
+family = os.environ.get("CUDA_FAMILY", "cu128")
 mach   = platform.machine()
 print(f"build target: TARGETARCH={target} platform.machine()={mach}")
 
@@ -361,18 +386,26 @@ arches = torch._C._cuda_getArchFlags().split()
 print("torch", torch.__version__, "cuda", torch.version.cuda)
 print("arches:", arches)
 assert torch.__version__.startswith("2.11.0"), f"torch silently moved: {torch.__version__}"
-assert "+cu128" in torch.__version__, f"cu build silently changed: {torch.__version__}"
-assert "sm_100" in arches, f"sm_100 (B200/GB200) missing: {arches}"
-# cu128 wheels ship sm_120 native SASS on both amd64 and aarch64. On arm64 DGX
-# Spark (sm_121) runs it via forward-compat; sm_121 is never in a cu128 wheel.
-assert "sm_120" in arches, f"sm_120 missing: {arches}"
-print(f"OK: torch 2.11.0+cu128 with sm_100 + sm_120 native SASS intact ({target})")
+assert f"+{family}" in torch.__version__, f"cu build silently changed: {torch.__version__}"
+if family == "cu126":
+    # the opt-in Pascal build: the whole point is sm_60 SASS. The wheel ships no
+    # separate sm_61; sm_60 SASS runs on sm_61 (GTX 10xx) within the major.
+    for sm in ("sm_60", "sm_70", "sm_75"):
+        assert sm in arches, f"{sm} missing from the cu126 wheel: {arches}"
+    print(f"OK: torch 2.11.0+cu126 with Pascal (sm_60) SASS intact ({target})")
+else:
+    assert "sm_100" in arches, f"sm_100 (B200/GB200) missing: {arches}"
+    # cu128 wheels ship sm_120 native SASS on both amd64 and aarch64. On arm64 DGX
+    # Spark (sm_121) runs it via forward-compat; sm_121 is never in a cu128 wheel.
+    assert "sm_120" in arches, f"sm_120 missing: {arches}"
+    print(f"OK: torch 2.11.0+cu128 with sm_100 + sm_120 native SASS intact ({target})")
 
 from importlib.metadata import version, PackageNotFoundError
-# xformers is amd64-only (aarch64 wheel gap -- see header).
+# xformers is amd64-only (aarch64 wheel gap -- see header), and not in cu126 builds.
 REQUIRED = ["torch", "triton", "bitsandbytes", "unsloth",
             "unsloth_zoo", "transformers", "trl", "peft", "accelerate"]
-if target == "amd64":
+with_xformers = target == "amd64" and family != "cu126"
+if with_xformers:
     REQUIRED.insert(2, "xformers")
 missing = []
 for pkg in REQUIRED:
@@ -388,7 +421,7 @@ print("OK: all required wheels present")
 # Lightweight imports: these init without touching CUDA, unlike unsloth.
 import importlib
 LIGHT_IMPORTS = ["bitsandbytes", "triton"]
-if target == "amd64":
+if with_xformers:
     LIGHT_IMPORTS.insert(0, "xformers")
 for pkg in LIGHT_IMPORTS:
     importlib.import_module(pkg)
@@ -401,6 +434,22 @@ from studio.backend.core.export import ExportBackend  # noqa: F401
 print("OK: the unsloth CLI can reach the studio export backend")
 PY
 
+# llama.cpp from source, only when LLAMA_CUDA_ARCHS is set (the cu126 / Pascal build):
+# no published bundle has sm_60/61 kernels. Needs this stage's nvcc + cuBLAS headers;
+# the runtime stage copies the result and skips its download. Default builds leave an
+# empty dir here, and the runtime stage fetches the prebuilt exactly as before.
+ARG LLAMA_PREBUILT_TAG=latest
+ARG LLAMA_CUDA_ARCHS=""
+COPY fetch_llama_prebuilt.py /tmp/fetch_llama_prebuilt.py
+RUN set -eux \
+ && mkdir -p /opt/unsloth/llama.cpp \
+ && if [ -n "${LLAMA_CUDA_ARCHS}" ]; then \
+        ${VENV}/bin/python /tmp/fetch_llama_prebuilt.py \
+            "${LLAMA_PREBUILT_TAG}" "${TARGETARCH:-amd64}" /opt/unsloth/llama.cpp \
+            "${LLAMA_CUDA_ARCHS}"; \
+    fi \
+ && rm -f /tmp/fetch_llama_prebuilt.py
+
 # Stage 2: runtime -- slim, no nvcc, no cuDNN/cuBLAS layers.
 # The "-base-" variant drops ~2.7 GB of system CUDA libs we never load: torch
 # wheels bake their own cuDNN/cuBLAS into torch/lib/ and resolve via RPATH. The
@@ -412,6 +461,8 @@ FROM nvidia/cuda:${CUDA_VERSION}-base-ubuntu${UBUNTU_VERSION} AS runtime
 ARG TARGETARCH
 ARG PYTHON_VERSION
 ARG CUDA_VERSION
+ARG CUDA_FAMILY
+ARG TORCH_CUDA_ARCH_LIST
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -421,7 +472,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TRITON_CACHE_DIR=/workspace/.cache/triton \
     # Keep the arch list at runtime so an in-container source build gets the same
     # SASS coverage as the builder (10.3 omitted; cu12.8 can't emit it).
-    TORCH_CUDA_ARCH_LIST="7.5;8.0;8.6;8.9;9.0;10.0;12.0+PTX"
+    TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" \
+    # entrypoint.sh / smoke_test.py pick their GPU range from this (cu128: sm_75+, cu126: sm_50-90).
+    UNSLOTH_IMAGE_CUDA_FAMILY="${CUDA_FAMILY}"
 
 # System packages needed by the notebooks:
 #   zstd    Ollama installer (`curl ollama.com/install.sh | sh`) extracts a zstd tarball
@@ -459,7 +512,11 @@ COPY --from=builder /opt/unsloth-venv /opt/unsloth-venv
 # LOAD, so neither is a global default (would break 570-579 drivers).
 # select_cuda_jit_tools in entrypoint.sh activates them per device, only for
 # sm_103/sm_121 (>=580 drivers). Both arches carry the ~400 MB.
+# cu126 (Pascal) builds skip all of it: no Blackwell to serve, and it saves ~400 MB.
 RUN set -eux; \
+        if [ "${CUDA_FAMILY}" = "cu126" ]; then \
+            echo ">> CUDA_FAMILY=cu126: skipping the cu13 Blackwell JIT tools"; exit 0; \
+        fi; \
         # The base already configures the CUDA apt repo with its own Signed-By
         # keyring; a second cuda-keyring would make apt-get update refuse the repo.
         # The base repo serves 13.x too, so install cu13 packages directly.
@@ -471,7 +528,7 @@ RUN set -eux; \
         # builds resolve /usr/local/cuda/bin/nvcc, and cu13 cubins need driver
         # >= 580 while this image supports 570+). The cu13 tools stay reachable by
         # absolute path; --set also stops later apt ops flipping it again.
-        update-alternatives --set cuda /usr/local/cuda-12.8; \
+        update-alternatives --set cuda "/usr/local/cuda-${CUDA_VERSION%.*}"; \
         rm -rf /var/lib/apt/lists/*; \
         # (1) NVRTC staging: keep the wheel's cu12.8 lib as .cu128.orig, point
         #     libnvrtc.so.12 at it, stage .cu13 -> the cu13 lib;
@@ -511,10 +568,18 @@ RUN set -eux \
 # /opt (not /root) so it survives `docker run --user`. Default "latest" resolves
 # the newest release; build.sh pins a concrete tag so the cache busts only on new
 # releases. --build-arg LLAMA_PREBUILT_TAG=<tag> for a frozen build.
+#
+# A cu126 build compiled llama.cpp in the builder (LLAMA_CUDA_ARCHS); copy it and
+# skip the download. In default builds the builder's dir is empty.
 ARG LLAMA_PREBUILT_TAG=latest
+COPY --from=builder /opt/unsloth/llama.cpp /opt/unsloth/llama.cpp
 COPY fetch_llama_prebuilt.py /tmp/fetch_llama_prebuilt.py
-RUN /opt/unsloth-venv/bin/python /tmp/fetch_llama_prebuilt.py \
-        "${LLAMA_PREBUILT_TAG}" "${TARGETARCH:-amd64}" /opt/unsloth/llama.cpp \
+RUN if [ ! -f /opt/unsloth/llama.cpp/UNSLOTH_PREBUILT_INFO.json ]; then \
+        /opt/unsloth-venv/bin/python /tmp/fetch_llama_prebuilt.py \
+            "${LLAMA_PREBUILT_TAG}" "${TARGETARCH:-amd64}" /opt/unsloth/llama.cpp; \
+    else \
+        echo ">> using the llama.cpp built from source in the builder stage"; \
+    fi \
  && rm -f /tmp/fetch_llama_prebuilt.py \
  && cat /opt/unsloth/llama.cpp/UNSLOTH_PREBUILT_INFO.json
 
