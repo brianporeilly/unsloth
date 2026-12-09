@@ -374,8 +374,9 @@ if not torch.cuda.is_available():
     print()
     import os
     if os.environ.get("UNSLOTH_IMAGE_CUDA_FAMILY") == "cu126":
-        print("This is the cu126 (Pascal) build: the host driver must run CUDA 12")
-        print("(>= 525.60.13 via minor-version compatibility; >= 560 for native 12.6).")
+        print("This is the cu126 (Pascal) build, so the host driver MUST be:")
+        print("  >= 550.54   (CUDA 12.4; runs the CUDA 12.6 stack through minor version compatibility)")
+        print("  or R535     on data center cards (Tesla P100 / V100), which the image also accepts")
         print("Pascal's last supported driver branch is R580.")
         print()
         print("Check the host (NOT the container) with:  nvidia-smi")

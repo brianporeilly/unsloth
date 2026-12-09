@@ -221,6 +221,7 @@ if [[ $STUDIO -eq 1 ]]; then
         -f Dockerfile.studio \
         --build-arg BASE_IMAGE="${IMAGE_NAME}:${TAG}" \
         --build-arg TORCH_FAMILY_OVERRIDE="${CUDA_FAMILY:-}" \
+        --build-arg STUDIO_IMAGE_NAME_OVERRIDE="${IMAGE_NAME}:${TAG}-studio" \
         --build-arg UNSLOTH_STUDIO_REF="${UNSLOTH_STUDIO_REF}" \
         --build-arg UNSLOTH_STUDIO_ZOO_REF="${UNSLOTH_ZOO_REF}" \
         --build-arg LLAMA_PREBUILT_TAG="${LLAMA_PREBUILT_TAG}" \

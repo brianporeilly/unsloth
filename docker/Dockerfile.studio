@@ -273,7 +273,13 @@ RUN chmod +x /usr/local/bin/unsloth-studio-home \
              /usr/local/bin/unsloth-llama-update \
              /usr/local/bin/unsloth-jupyter-tunnel
 # Studio reads this to show Docker update steps in Settings.
-RUN echo "unsloth/unsloth" > /etc/unsloth-studio-image
+# build.sh --pascal --studio names its own image: `docker pull unsloth/unsloth` would
+# swap a Pascal image for the cu128 one, which has no kernels for that GPU.
+ARG STUDIO_IMAGE_NAME_OVERRIDE=""
+RUN echo "unsloth/unsloth" > /etc/unsloth-studio-image \
+ && if [ -n "${STUDIO_IMAGE_NAME_OVERRIDE}" ]; then \
+        echo "${STUDIO_IMAGE_NAME_OVERRIDE}" > /etc/unsloth-studio-image; \
+    fi
 
 # Studio, JupyterLab, sshd. All bind 0.0.0.0 in the container; publish with -p.
 EXPOSE 8000 8888 22
